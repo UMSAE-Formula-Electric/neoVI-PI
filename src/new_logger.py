@@ -23,6 +23,7 @@ import signal
 import queue
 import threading
 #import curse_display
+from vcan_mirror import VcanMirror, parse_mirror_args
 from datetime import datetime
 from pathlib import Path
 
@@ -168,6 +169,7 @@ def capture_thread(
     stop_event: threading.Event,
     poll_s: float,
     hw_errors: list[int],   # shared mutable counter [total_errors]
+    mirror: "VcanMirror | None" = None,
 ):
     """
     Polls ics.get_messages() and pushes raw tuples onto raw_queue.
@@ -199,12 +201,23 @@ def capture_thread(
         for m in msgs:
             if net_ids and m.NetworkID not in net_ids:
                 continue
+            arb_id = m.ArbIDOrHeader & 0x1FFFFFFF
+            data = bytes(m.Data[:m.NumberBytesData])
+            if mirror is not None and not (m.StatusBitField & ics.SPY_STATUS_GLOBAL_ERR):
+                # Non-blocking copy onto vcan for Zelos/candump; drops if full.
+                mirror.send(
+                    m.NetworkID,
+                    arb_id,
+                    data[:8],
+                    extended=bool(m.StatusBitField & ics.SPY_STATUS_XTD_FRAME),
+                    remote=bool(m.StatusBitField & ics.SPY_STATUS_REMOTE_FRAME),
+                )
             raw_queue.put((
                 m.TimeSystem,
-                m.ArbIDOrHeader & 0x1FFFFFFF,
+                arb_id,
                 m.NetworkID,
                 m.NumberBytesData,
-                bytes(m.Data[:m.NumberBytesData]),
+                data,
             ))
 
     # Signal the writer that capture is done.
@@ -289,6 +302,10 @@ def main():
                    help="Path to .dbc file for decoding.")
     p.add_argument("--poll-ms", type=float, default=10.0,
                    help="Capture poll interval in milliseconds (default: 10).")
+    p.add_argument("--mirror", nargs="+", default=[], metavar="CHANNEL=IFACE",
+                   help="Copy raw frames onto SocketCAN interfaces for Zelos/candump, "
+                        "e.g. --mirror HSCAN=vcan0 HSCAN2=vcan1. Non-blocking; "
+                        "frames are dropped (and counted) if nobody keeps up.")
     args = p.parse_args()
 
     # Load DBC
@@ -304,12 +321,24 @@ def main():
     dbc_index = build_dbc_index(db)
     out_path  = ensure_output_path(args.out)
     net_ids   = resolve_net_ids(args.channels)
+    mirror = None
+    if args.mirror:
+        mirror_map = {}
+        for ch, iface in parse_mirror_args(args.mirror).items():
+            ids = resolve_net_ids([ch])
+            if not ids:
+                raise SystemExit(f"--mirror: unknown channel '{ch}'")
+            for nid in ids:
+                mirror_map[nid] = iface
+        mirror = VcanMirror(mirror_map)   # fails fast if vcan isn't set up
+        log(f"Mirror   : {args.mirror}")
     device    = open_device(args.serial)
     
     
-    log("DBC index:")
-    for fid, msg in dbc_index.items():
-        log(f"  {fid:#010x}  {msg.name}")
+    if dbc_index:
+        log("DBC index:")
+        for fid, msg in dbc_index.items():
+            log(f"  {fid:#010x}  {msg.name}")
     log("")
     
     log(f"Filtering for net_ids: {net_ids}")
@@ -334,7 +363,7 @@ def main():
     # Start threads
     t_capture = threading.Thread(
         target=capture_thread,
-        args=(device, net_ids, raw_queue, stop_event, args.poll_ms / 1000.0, hw_errors),
+        args=(device, net_ids, raw_queue, stop_event, args.poll_ms / 1000.0, hw_errors, mirror),
         name="capture",
         daemon=True,
     )
@@ -414,7 +443,8 @@ def main():
             now = time.monotonic()
             if now - last_stats_t >= 1.0:
                 qsize = raw_queue.qsize()
-                log(f"[stats] {frame_counter[0]} frames  |  queue: {qsize}  |  hw errors: {hw_errors[0]}")
+                log(f"[stats] {frame_counter[0]} frames  |  queue: {qsize}  |  hw errors: {hw_errors[0]}"
+                    + (f"  |  {mirror.stats()}" if mirror else ""))
                 if qsize > QUEUE_MAXSIZE * 0.8:
                     log("[WARN] Queue >80% full — writer can't keep up. Consider --poll-ms 25.")
                 last_stats_t = now
@@ -440,6 +470,9 @@ def main():
     log(f"\nStopped. Wrote {frame_counter[0]} frames to {out_path}")
     if hw_errors[0]:
         log(f"[WARN] Total hardware errors reported: {hw_errors[0]}")
+    if mirror is not None:
+        log(mirror.stats())
+        mirror.close()
 
 
 if __name__ == "__main__":
